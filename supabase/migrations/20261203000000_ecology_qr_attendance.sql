@@ -131,7 +131,90 @@ BEGIN
     SELECT 1 FROM public.user_roles r
     WHERE r.user_id = v_uid AND r.role = 'admin'
   ) THEN RAISE EXCEPTION 'Course administrator access is required.'; END IF;
-  IF v_prefix IS NULL OR v_prefix !~ '^[A-Z0-9_-]{2,24}$' THEN
+  IF v_prefix IS NULL OR v_prefix !~ '^[A-Z0-9_, -]{2,24} THEN
+    RAISE EXCEPTION 'Enter a prefix using 2–24 letters, numbers, commas, spaces, dashes or underscores.';
+  END IF;
+  IF p_minutes IS NULL OR p_minutes < 2 OR p_minutes > 15 THEN
+    RAISE EXCEPTION 'Attendance window must be between 2 and 15 minutes.';
+  END IF;
+  UPDATE ecology_internal.attendance_sessions
+  SET closed_at = now()
+  WHERE closed_at IS NULL AND expires_at > now();
+  INSERT INTO ecology_internal.attendance_sessions(prefix, created_by, expires_at)
+  VALUES (v_prefix, v_uid, now() + make_interval(mins => p_minutes))
+  RETURNING * INTO v_session;
+  RETURN jsonb_build_object('id', v_session.id, 'prefix', v_session.prefix,
+    'created_at', v_session.created_at, 'expires_at', v_session.expires_at);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ecology_attendance_close()
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
+AS $$
+DECLARE v_uid uuid := auth.uid();
+BEGIN
+  IF v_uid IS NULL OR NOT EXISTS (
+    SELECT 1 FROM public.user_roles r
+    WHERE r.user_id = v_uid AND r.role = 'admin'
+  ) THEN RAISE EXCEPTION 'Course administrator access is required.'; END IF;
+  UPDATE ecology_internal.attendance_sessions
+  SET closed_at = now()
+  WHERE closed_at IS NULL AND expires_at > now();
+  RETURN true;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.ecology_attendance_admin_state()
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_session_id uuid;
+  v_session jsonb;
+  v_roster jsonb;
+  v_records jsonb;
+BEGIN
+  IF v_uid IS NULL OR NOT EXISTS (
+    SELECT 1 FROM public.user_roles r
+    WHERE r.user_id = v_uid AND r.role = 'admin'
+  ) THEN RAISE EXCEPTION 'Course administrator access is required.'; END IF;
+  SELECT s.id, jsonb_build_object('id', s.id, 'prefix', s.prefix,
+      'created_at', s.created_at, 'expires_at', s.expires_at, 'closed_at', s.closed_at,
+      'is_open', (s.closed_at IS NULL AND s.expires_at > now()))
+  INTO v_session_id, v_session
+  FROM ecology_internal.attendance_sessions s
+  ORDER BY s.created_at DESC LIMIT 1;
+  SELECT coalesce(jsonb_agg(jsonb_build_object('class_number', r.class_number,
+      'full_name', r.full_name, 'matric_number', r.matric_number) ORDER BY r.class_number), '[]'::jsonb)
+  INTO v_roster
+  FROM ecology_internal.student_roster r;
+  IF v_session_id IS NOT NULL THEN
+    SELECT coalesce(jsonb_agg(jsonb_build_object('class_number', a.class_number,
+        'full_name', r.full_name, 'matric_number', r.matric_number,
+        'checked_in_at', a.checked_in_at) ORDER BY a.class_number), '[]'::jsonb)
+    INTO v_records
+    FROM ecology_internal.attendance_records a
+    JOIN ecology_internal.student_roster r USING (class_number)
+    WHERE a.session_id = v_session_id;
+  ELSE
+    v_records := '[]'::jsonb;
+  END IF;
+  RETURN jsonb_build_object('session', v_session, 'roster', v_roster,
+      'records', coalesce(v_records, '[]'::jsonb));
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.ecology_attendance_context() FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.ecology_attendance_mark(text,text) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.ecology_attendance_open(text,integer) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.ecology_attendance_close() FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.ecology_attendance_admin_state() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.ecology_attendance_context() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.ecology_attendance_mark(text,text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.ecology_attendance_open(text,integer) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.ecology_attendance_close() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.ecology_attendance_admin_state() TO authenticated;
+ THEN
     RAISE EXCEPTION 'Enter a prefix using 2–24 letters, numbers, dashes or underscores.';
   END IF;
   IF p_minutes IS NULL OR p_minutes < 2 OR p_minutes > 15 THEN
